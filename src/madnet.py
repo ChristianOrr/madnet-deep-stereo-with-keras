@@ -1,4 +1,3 @@
-import tensorflow as tf
 import keras
 from src.model_layers import WarpImageBlock, ModuleM, RefinementBlock
 
@@ -120,77 +119,30 @@ class MADNet(keras.Model):
         ############################REFINEMENT################################
         self.refinement = RefinementBlock(out_height=height, out_width=width)
 
-    @tf.function(jit_compile=True)
-    def train_step(self, data):
+    def _resolve_targets(self, x, y_pred):
         """
-        This adds the following training features:
+        Training features:
             1. Training without groundtruth disparity. (self-supervised training)
-            2. Tensorboard summaries.
-            3. Loss is reduced for batch sizes larger than 1.
+            2. Loss is reduced for batch sizes larger than 1.
         """
-        # Left, right image inputs and groundtruth target disparity
-        inputs = data
-        left_input = inputs["left_input"]
-        right_input = inputs["right_input"]
+        if "disp_map" not in x:
+            # Self-supervised: use image reprojection (left image vs warped right)
+            return x["left_input"], self.warp_block([x["right_input"], y_pred])
+        # Supervised training: y_true is the ground-truth disparity map
+        return x["disp_map"], y_pred
 
-        with tf.GradientTape(persistent=False) as tape:
-            # Forward pass
-            final_disparity = self(inputs=inputs, training=True)
-            # Calculate loss using compiled_loss (ensures correct handling of loss objects)
-            if "disp_map" not in inputs.keys():
-                # Self-supervised: use image reprojection (left image vs warped right)
-                warped_left = self.warp_block([right_input, final_disparity])
-                y_true = left_input
-                y_pred = warped_left
-            else:
-                # Supervised training: y_true is the ground-truth disparity map
-                y_true = inputs["disp_map"]
-                y_pred = final_disparity
+    def compute_loss(self, x=None, y=None, y_pred=None, sample_weight=None, training=True):
+        y_true, y_pred_for_loss = self._resolve_targets(x, y_pred)
+        loss = super().compute_loss(
+            x=x, y=y_true, y_pred=y_pred_for_loss, sample_weight=sample_weight, training=training
+        )
+        # Perform reduction on the loss for backprop
+        batch_size = keras.ops.shape(x["left_input"])[0]
+        return loss / keras.ops.cast(batch_size, dtype="float32")
 
-            # compute_loss returns the (possibly unreduced) loss; add regularization losses manually
-            loss = self.compute_loss(x=inputs, y=y_true, y_pred=y_pred)
-            # Add any regularization losses that may be present on the model
-            if self.losses:
-                reg_loss = keras.ops.add_n(self.losses)
-                if reg_loss is not None:
-                    loss = loss + reg_loss
-            # Perform reduction on the loss for backprop
-            batch_size = keras.ops.shape(left_input)[0]
-            reduced_loss = loss / keras.ops.cast(batch_size, dtype="float32")
-
-    # Compute gradients
-        trainable_vars = self.trainable_variables
-        gradients = tape.gradient(reduced_loss, trainable_vars)   
-
-        # Run backwards pass.
-        # filter out None grads and apply
-        grads_and_vars = [(g, v) for g, v in zip(gradients, trainable_vars) if g is not None]
-        if grads_and_vars:
-            grads, vars_ = zip(*grads_and_vars)
-            self.optimizer.apply_gradients(zip(grads, vars_))
-
-        # Update metrics manually (replacement for deprecated compiled_metrics)
-        for metric in self.metrics:
-            metric.update_state(y_true, y_pred)
-
-        return {m.name: m.result() for m in self.metrics}
-
-    @tf.function(jit_compile=True)
-    def test_step(self, data):
-        inputs = data
-        # Use the model's predict_step to get predictions for this test batch
-        y_pred = self.predict_step(data)
-
-        # Compute and update loss-related state if needed
-        y_true = inputs.get("disp_map", None)
-        # If a loss is configured, compute it to ensure any stateful loss metrics are updated
-        if y_true is not None:
-            _ = self.compute_loss(x=inputs, y=y_true, y_pred=y_pred)
-
-        for metric in self.metrics:
-            metric.update_state(y_true, y_pred)
-
-        return {m.name: m.result() for m in self.metrics}
+    def compute_metrics(self, x, y, y_pred, sample_weight=None):
+        y_true, y_pred_for_metrics = self._resolve_targets(x, y_pred)
+        return super().compute_metrics(x, y_true, y_pred_for_metrics, sample_weight)
 
     def call(self, inputs, training=None):
         # left and right image inputs are set to the same resolution

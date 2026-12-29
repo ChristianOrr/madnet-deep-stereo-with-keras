@@ -1,6 +1,5 @@
 import os
 import tensorflow as tf
-import keras
 
 
 class StereoDatasetCreator():
@@ -35,15 +34,18 @@ class StereoDatasetCreator():
         self.shuffle = shuffle
         self.augment = augment
 
-        self.left_names = keras.ops.array(
+        # These stay tf.constant string tensors (not keras.ops.array, which has no
+        # string dtype support on the jax/torch backends) since they're only ever
+        # indexed by a traced tf.data index inside the tf.data graph below.
+        self.left_names = tf.constant(
             sorted([str(name) for name in os.listdir(left_dir) if os.path.isfile(f"{self.left_dir}/{name}")]
             )
         )
-        self.right_names = keras.ops.array(
+        self.right_names = tf.constant(
             sorted([str(name) for name in os.listdir(right_dir) if os.path.isfile(f"{self.right_dir}/{name}")])
         )
         if self.disp_dir is not None:
-            self.disp_names = keras.ops.array(
+            self.disp_names = tf.constant(
                 sorted([str(name) for name in os.listdir(disp_dir) if os.path.isfile(f"{self.disp_dir}/{name}")])
             )
 
@@ -74,7 +76,7 @@ class StereoDatasetCreator():
         # Using tf.io.read_file since it can take a tensor as input
         raw = tf.io.read_file(path)
         image = tf.io.decode_image(raw, channels=3, dtype="float32", expand_animations=False)
-        image = keras.ops.image.resize(image, [self.height, self.width], interpolation="bilinear")
+        image = tf.image.resize(image, [self.height, self.width], method="bilinear")
         if self.augment:
             image = tf.image.random_hue(image, 0.08)
             image = tf.image.random_saturation(image, 0.6, 1.6)
@@ -133,9 +135,9 @@ class StereoDatasetCreator():
             return tf.stack([height, width, 1])
 
         shape = tf.cond(is_color, get_color_shape, get_mono_shape)
-        image = keras.ops.reshape(data_vector, shape)
-        
-        image = keras.ops.flip(image, axis=0)
+        image = tf.reshape(data_vector, shape)
+
+        image = tf.reverse(image, axis=[0])
 
         return image
 
@@ -152,19 +154,18 @@ class StereoDatasetCreator():
         """
         disp_map = self._read_pfm_tf(path)
 
-        disp_map = keras.ops.where(keras.ops.isinf(disp_map), 0.0, disp_map)
+        disp_map = tf.where(tf.math.is_inf(disp_map), tf.zeros_like(disp_map), disp_map)
 
-        # Replace the Python `if` with a graph-compatible `keras.ops.cond`
+        # Replace the Python `if` with a graph-compatible `tf.cond`
         # Replace: if disp_map.mean() < 0: disp_map *= -1
-        disp_map = keras.ops.cond(
-            keras.ops.mean(disp_map) < 0.0,
+        disp_map = tf.cond(
+            tf.reduce_mean(disp_map) < 0.0,
             lambda: disp_map * -1.0,  # op to run if true
             lambda: disp_map          # op to run if false
         )
 
-        # This operation was already using Keras, so it remains the same.
-        disp_map = keras.ops.image.resize(
-            disp_map, [self.height, self.width], interpolation="nearest"
+        disp_map = tf.image.resize(
+            disp_map, [self.height, self.width], method="nearest"
         )
         
         return disp_map
@@ -202,10 +203,10 @@ class StereoDatasetCreator():
             disp_bytes = tf.io.read_file(disp_path)
             # Using uint16 for higher precision, channels=1 for grayscale
             disp_map = tf.io.decode_png(disp_bytes, dtype="uint16", channels=1)
-            disp_map = keras.ops.cast(disp_map, dtype="float32")
+            disp_map = tf.cast(disp_map, dtype=tf.float32)
             disp_map = disp_map / 256.0
             # Using nearest neighbor interpolation for sparse groundtruth disparities
-            return keras.ops.image.resize(disp_map, [self.height, self.width], interpolation="nearest")
+            return tf.image.resize(disp_map, [self.height, self.width], method="nearest")
 
         # Use tf.cond to choose the correct processing path.
         # It takes a boolean tensor and two functions to execute.

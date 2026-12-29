@@ -15,6 +15,10 @@ dependencies = [
     "keras>=3.11.3",
     "jupyter>=1.1.1",
     "wandb>=0.28.1",
-    "tensorflow[and-cuda]>=2.21.0",
+    "tensorflow>=2.21.0",
     "tensorboard>=2.21.0",
+    "jax[cuda12]>=0.6"
 ]
+
+[project.optional-dependencies]
+jax = ["jax[cuda12]>=0.6"]

@@ -1,4 +1,19 @@
 
+VALID_BACKENDS = {"tensorflow", "jax"}
+
+
+def peek_backend(raw_cfg: dict, default: str = "tensorflow") -> str:
+    """
+    Reads the `backend` key from a raw (not yet normalized) config dict.
+    This must be called, and `os.environ["KERAS_BACKEND"]` set from its
+    result, before `keras` (or anything that imports it) is imported
+    anywhere in the process - the backend is locked in at first import.
+    """
+    backend = str((raw_cfg or {}).get("backend") or default).strip().lower()
+    if backend not in VALID_BACKENDS:
+        raise ValueError(f"Config key 'backend' must be one of {sorted(VALID_BACKENDS)}. Got: {backend!r}")
+    return backend
+
 
 # Normalize and validate config values coming from YAML (strings, numbers, booleans)
 def _coerce_bool(val):
@@ -33,6 +48,8 @@ def normalize_config(cfg: dict) -> dict:
     for k in bool_keys:
         if k in out:
             out[k] = _coerce_bool(out[k])
+
+    out["backend"] = peek_backend(out)
 
     # Normalize empty strings to None for path-like fields
     for k in ["train_left_dir", "train_right_dir", "train_disp_dir", "val_left_dir", "val_right_dir", "val_disp_dir", "weights_path", "output_dir"]:

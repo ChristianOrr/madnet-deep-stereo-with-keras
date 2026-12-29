@@ -1,3 +1,5 @@
+# Keras backend to train with: "tensorflow" or "jax"
+backend: "jax"
 train_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/left_small"
 train_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/right_small"
 train_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/left_small"

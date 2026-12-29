@@ -9,6 +9,13 @@ from keras.src.utils import file_utils
 
 
 def run_train(args):
+    if keras.backend.backend() != "tensorflow":
+        # tf.data is used for the input pipeline regardless of backend, but
+        # the model itself runs on a different backend here - keep
+        # TensorFlow off the GPU so it doesn't fight that backend for VRAM
+        # in this same process. Must happen before TF touches the GPU at all.
+        tf.config.set_visible_devices([], "GPU")
+
     perform_val = False
     if args.val_left_dir is not None and args.val_right_dir is not None and args.val_disp_dir is not None:
         perform_val = True
@@ -25,6 +32,17 @@ def run_train(args):
     left = tf.zeros((args.batch_size, args.height, args.width, 3), dtype=tf.float32)
     right = tf.zeros_like(left)
     _ = model({"left_input": left, "right_input": right}, training=False)
+    # warp_block is only used for self-supervised loss (see MADNet._resolve_targets)
+    # and M6's internal warp_image_block is only used when a previous disparity
+    # exists (never true for the coarsest scale), so a plain forward pass never
+    # builds either. Build them explicitly here so Trainer._symbolic_build never
+    # needs to trace the whole model to finish building - that abstract/symbolic
+    # trace is incompatible with the dynamic-shape arithmetic in BilinearSampler
+    # on the jax backend. Shapes are arbitrary (these layers have no weights).
+    dummy_img = tf.zeros((1, 8, 8, 4), dtype=tf.float32)
+    dummy_flow = tf.zeros((1, 8, 8, 1), dtype=tf.float32)
+    _ = model.warp_block([dummy_img, dummy_flow])
+    _ = model.M6.warp_image_block([dummy_img, dummy_flow])
     pretrained_weights = {"synthetic", "kitti", "tf1_conversion_synthetic", "tf1_conversion_kitti"}
     
     if args.weights_path is None:
@@ -63,7 +81,20 @@ def run_train(args):
             metrics=[EndPointError(), Bad3()],
             run_eagerly=False
         )
-        
+
+    # The compiled loss/metrics also only build their state lazily on first
+    # use, which would otherwise force the same whole-model symbolic trace
+    # described above (Trainer._symbolic_build runs it whenever the model,
+    # compiled metrics, or compiled loss are unbuilt). Build them eagerly here
+    # too, then reset so this dummy pass doesn't pollute epoch 1's metrics.
+    dummy_x = {"left_input": left, "right_input": right}
+    if args.train_disp_dir is not None:
+        dummy_x["disp_map"] = tf.zeros_like(left[..., :1])
+    dummy_pred = model(dummy_x, training=False)
+    _ = model.compute_loss(x=dummy_x, y_pred=dummy_pred)
+    _ = model.compute_metrics(x=dummy_x, y=None, y_pred=dummy_pred)
+    model.reset_metrics()
+
     # Get training data
     train_dataset = StereoDatasetCreator(
         left_dir=args.train_left_dir,

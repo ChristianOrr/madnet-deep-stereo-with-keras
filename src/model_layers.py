@@ -87,11 +87,19 @@ class BilinearSampler(keras.layers.Layer):
     def __init__(self):
         super(BilinearSampler, self).__init__()
 
+    def build(self, input_shape):
+        # No weights to create; skip Keras's default trace-based auto-build,
+        # which fails on the jax backend since it traces this layer's dynamic
+        # shape arithmetic with abstract (non-concrete) values.
+        self.built = True
+
     def _repeat(self, x, n_repeats):
+        # n_repeats is a plain Python int derived from static tensor shapes -
+        # keep it that way. Wrapping it via keras.ops.stack(...) (as this used
+        # to) turns it into a jax tracer under jit, which `ones(shape=...)`
+        # then rejects since array-creation shapes must stay concrete.
         rep = keras.ops.transpose(
-            keras.ops.expand_dims(keras.ops.ones(shape=keras.ops.stack([
-                n_repeats,
-            ])), 1), [1, 0])
+            keras.ops.expand_dims(keras.ops.ones(shape=(n_repeats,)), 1), [1, 0])
         rep = keras.ops.cast(rep, 'float32')
         x = keras.ops.matmul(keras.ops.reshape(x, (-1, 1)), rep)
         return keras.ops.reshape(x, [-1])
@@ -181,6 +189,11 @@ class WarpImageBlock(keras.layers.Layer):
     def __init__(self):
         super(WarpImageBlock, self).__init__()
         self.bilinear_sampler = BilinearSampler()
+
+    def build(self, input_shape):
+        # No weights to create; skip Keras's default trace-based auto-build
+        # (see BilinearSampler.build).
+        self.built = True
 
     def build_coords(self, immy):
         max_height = 2048
