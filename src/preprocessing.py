@@ -1,4 +1,7 @@
+import json
 import os
+
+import numpy as np
 import tensorflow as tf
 
 
@@ -16,6 +19,10 @@ class StereoDatasetCreator():
         width: desired width of the image (will be reshaped to this width if necessary)
         shuffle: True/False
         (Optional) disp_dir: path to disparity maps folder
+        (Optional) cache_path: file with the decoded and resized images. It's
+            created if it doesn't exist. Reading it is much faster than decoding
+            the images, but it needs height * width * 8 bytes per stereo pair.
+        (Optional) max_samples: only use this many samples, evenly spread over the dataset
     Returns:
         object that can be called to return a tf.data.Dataset
         dataset will return values of the form: 
@@ -24,7 +31,8 @@ class StereoDatasetCreator():
 
     This can prepare MADNet data for training/evaluation and prediction
     """
-    def __init__(self, left_dir, right_dir, height, width, batch_size=1, shuffle=False, disp_dir=None, augment=False):
+    def __init__(self, left_dir, right_dir, height, width, batch_size=1, shuffle=False, disp_dir=None, augment=False,
+                 cache_path=None, max_samples=None):
         self.left_dir = left_dir
         self.right_dir = right_dir
         self.disp_dir = disp_dir
@@ -33,21 +41,17 @@ class StereoDatasetCreator():
         self.width = width
         self.shuffle = shuffle
         self.augment = augment
+        self.cache_path = cache_path
+        self.max_samples = max_samples
+        self._cache_file = None
 
         # These stay tf.constant string tensors (not keras.ops.array, which has no
         # string dtype support on the jax/torch backends) since they're only ever
         # indexed by a traced tf.data index inside the tf.data graph below.
-        self.left_names = tf.constant(
-            sorted([str(name) for name in os.listdir(left_dir) if os.path.isfile(f"{self.left_dir}/{name}")]
-            )
-        )
-        self.right_names = tf.constant(
-            sorted([str(name) for name in os.listdir(right_dir) if os.path.isfile(f"{self.right_dir}/{name}")])
-        )
+        self.left_names = tf.constant(self._list_files(left_dir))
+        self.right_names = tf.constant(self._list_files(right_dir))
         if self.disp_dir is not None:
-            self.disp_names = tf.constant(
-                sorted([str(name) for name in os.listdir(disp_dir) if os.path.isfile(f"{self.disp_dir}/{name}")])
-            )
+            self.disp_names = tf.constant(self._list_files(disp_dir))
 
         # Check that there is a left image for every right image
         self.num_left = len(self.left_names)
@@ -63,6 +67,13 @@ class StereoDatasetCreator():
                                  f"Left number: {self.num_left}. "
                                  f"Right number: {self.num_right}.")
 
+    @staticmethod
+    def _list_files(folder):
+        # scandir already knows which entries are files, checking them one by
+        # one takes minutes for big datasets on network or mounted drives
+        with os.scandir(folder) as entries:
+            return sorted(entry.name for entry in entries if entry.is_file())
+
     def _get_image(self, path):
         """
         Get a single image helper function
@@ -77,11 +88,12 @@ class StereoDatasetCreator():
         raw = tf.io.read_file(path)
         image = tf.io.decode_image(raw, channels=3, dtype="float32", expand_animations=False)
         image = tf.image.resize(image, [self.height, self.width], method="bilinear")
-        if self.augment:
-            image = tf.image.random_hue(image, 0.08)
-            image = tf.image.random_saturation(image, 0.6, 1.6)
-            image = tf.image.random_contrast(image, 0.7, 1.3)
         return image
+
+    def _augment_image(self, image):
+        image = tf.image.random_hue(image, 0.08)
+        image = tf.image.random_saturation(image, 0.6, 1.6)
+        return tf.image.random_contrast(image, 0.7, 1.3)
 
     def _read_pfm_tf(self, file_path):
         """
@@ -141,6 +153,17 @@ class StereoDatasetCreator():
 
         return image
 
+    def _resize_disp(self, disp_map):
+        """
+        Resizes a disparity map to the model resolution. Disparities are
+        horizontal pixel offsets, so the values must scale with the width too,
+        otherwise they don't match the resized images.
+        Nearest neighbor is used since groundtruth can be sparse.
+        """
+        scale = self.width / tf.shape(disp_map)[1]
+        disp_map = tf.image.resize(disp_map, [self.height, self.width], method="nearest")
+        return disp_map * tf.cast(scale, tf.float32)
+
     def _get_pfm(self, path):
         """
         Reads a single pfm disparity file and returns a disparity map.
@@ -164,11 +187,7 @@ class StereoDatasetCreator():
             lambda: disp_map          # op to run if false
         )
 
-        disp_map = tf.image.resize(
-            disp_map, [self.height, self.width], method="nearest"
-        )
-        
-        return disp_map
+        return self._resize_disp(disp_map)
 
     def _get_disp(self, disp_name):
         """
@@ -205,8 +224,7 @@ class StereoDatasetCreator():
             disp_map = tf.io.decode_png(disp_bytes, dtype="uint16", channels=1)
             disp_map = tf.cast(disp_map, dtype=tf.float32)
             disp_map = disp_map / 256.0
-            # Using nearest neighbor interpolation for sparse groundtruth disparities
-            return tf.image.resize(disp_map, [self.height, self.width], method="nearest")
+            return self._resize_disp(disp_map)
 
         # Use tf.cond to choose the correct processing path.
         # It takes a boolean tensor and two functions to execute.
@@ -221,9 +239,9 @@ class StereoDatasetCreator():
 
         return disp_map
 
-    def _process_single_batch(self, index):
+    def _load_sample(self, index):
         """
-        Processes a single batch using index to find the files
+        Loads and resizes a single sample using index to find the files
         Args: 
             index: Tensor integer
         Returns:
@@ -245,18 +263,104 @@ class StereoDatasetCreator():
         else:
             return {'left_input': left_image, 'right_input': right_image}
 
+    def _process_single_batch(self, index):
+        """
+        Returns a single sample, from the cache if there is one, with augmentation applied
+        """
+        sample = self._load_sample(index) if self.cache_path is None else self._load_cached_sample(index)
+        if self.augment:
+            for key in ("left_input", "right_input"):
+                sample[key] = self._augment_image(sample[key])
+        return sample
+
+    ################################CACHE######################################
+    def _cache_info(self):
+        return {
+            "left_dir": str(self.left_dir),
+            "right_dir": str(self.right_dir),
+            "disp_dir": None if self.disp_dir is None else str(self.disp_dir),
+            "height": self.height,
+            "width": self.width,
+            "samples": self.num_left,
+        }
+
+    def _prepare_cache(self):
+        """Opens the cache, creates it first if it doesn't exist yet"""
+        info_path = f"{self.cache_path}.json"
+        if not os.path.exists(info_path):
+            self._build_cache()
+            with open(info_path, "w") as f:
+                json.dump(self._cache_info(), f, indent=2)
+        with open(info_path) as f:
+            info = json.load(f)
+        if info != self._cache_info():
+            raise ValueError(
+                f"The cache {self.cache_path} was made from different data or settings, "
+                f"delete it or use another cache_dir.\nCache: {info}\nExpected: {self._cache_info()}"
+            )
+        self._cache_file = os.open(self.cache_path, os.O_RDONLY)
+
+    def _build_cache(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.cache_path)), exist_ok=True)
+        print(f"Creating the cache {self.cache_path} for {self.num_left} samples")
+
+        def encode(index):
+            sample = self._load_sample(index)
+            parts = [
+                tf.cast(tf.round(tf.clip_by_value(sample[key], 0.0, 1.0) * 255.0), tf.uint8)
+                for key in ("left_input", "right_input")
+            ]
+            if self.disp_dir is not None:
+                parts.append(tf.cast(sample["disp_map"], tf.float16))
+            return tuple(parts)
+
+        ds = tf.data.Dataset.range(self.num_left).map(encode, num_parallel_calls=os.cpu_count())
+        # Only gets its final name once it's complete
+        partial_path = f"{self.cache_path}.partial"
+        with open(partial_path, "wb") as f:
+            for i, parts in enumerate(ds.prefetch(16).as_numpy_iterator(), start=1):
+                for part in parts:
+                    f.write(part.tobytes())
+                if i % 1000 == 0:
+                    print(f"Cached {i}/{self.num_left}", flush=True)
+        os.replace(partial_path, self.cache_path)
+
+    def _load_cached_sample(self, index):
+        image_size = self.height * self.width * 3
+        # The disparities are float16, so 2 bytes per pixel
+        record_size = 2 * image_size + (0 if self.disp_dir is None else self.height * self.width * 2)
+
+        def read(i):
+            return np.frombuffer(os.pread(self._cache_file, record_size, int(i) * record_size), np.uint8)
+
+        record = tf.ensure_shape(tf.numpy_function(read, [index], tf.uint8, stateful=False), (record_size,))
+
+        def image(start):
+            pixels = tf.reshape(record[start:start + image_size], (self.height, self.width, 3))
+            return tf.cast(pixels, tf.float32) / 255.0
+
+        sample = {"left_input": image(0), "right_input": image(image_size)}
+        if self.disp_dir is not None:
+            disp_map = tf.bitcast(tf.reshape(record[2 * image_size:], (-1, 2)), tf.float16)
+            sample["disp_map"] = tf.cast(tf.reshape(disp_map, (self.height, self.width, 1)), tf.float32)
+        return sample
+
     def __call__(self):
         """
         Creates and returns a tensorflow data.Dataset
         The dataset is shuffled, batched and prefetched
         """
-        indexes = list(range(self.num_left))
+        if self.cache_path is not None and self._cache_file is None:
+            self._prepare_cache()
+        indexes = np.arange(self.num_left)
+        if self.max_samples is not None and self.max_samples < self.num_left:
+            indexes = np.linspace(0, self.num_left - 1, self.max_samples).astype(int)
         indexes_ds = tf.data.Dataset.from_tensor_slices(indexes)
         if self.shuffle:
-            indexes_ds = indexes_ds.shuffle(buffer_size=self.num_left, seed=101, reshuffle_each_iteration=False)
+            # A new order every epoch
+            indexes_ds = indexes_ds.shuffle(buffer_size=len(indexes), reshuffle_each_iteration=True)
 
-        ds = indexes_ds.map(self._process_single_batch)
+        ds = indexes_ds.map(self._process_single_batch, num_parallel_calls=os.cpu_count())
         ds = ds.batch(batch_size=self.batch_size, drop_remainder=True)
-        ds = ds.prefetch(buffer_size=10)
+        ds = ds.prefetch(buffer_size=4)
         return ds
-    

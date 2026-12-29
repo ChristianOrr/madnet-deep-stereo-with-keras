@@ -8,7 +8,7 @@ import yaml
 root_path = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(root_path)
 
-parser = argparse.ArgumentParser(description="Train MADNet from a YAML config (tensorflow or jax backend).")
+parser = argparse.ArgumentParser(description="Train MADNet from a YAML config (jax, tensorflow or torch backend).")
 parser.add_argument(
     "--config",
     default=os.path.join(root_path, "configs/train_config.yaml"),

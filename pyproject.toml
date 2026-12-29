@@ -17,8 +17,18 @@ dependencies = [
     "wandb>=0.28.1",
     "tensorflow>=2.21.0",
     "tensorboard>=2.21.0",
-    "jax[cuda12]>=0.6"
+    "jax[cuda12]>=0.6",
+    "torch>=2.6"
 ]
 
 [project.optional-dependencies]
 jax = ["jax[cuda12]>=0.6"]
+
+# Selects which torch build gets installed, remove this and tool.uv.sources for the default one
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

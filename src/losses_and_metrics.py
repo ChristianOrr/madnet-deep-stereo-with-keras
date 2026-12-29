@@ -114,9 +114,9 @@ class SSIMLoss(keras.losses.Loss):
 
         mean_SSIM = keras.ops.mean(SSIM)
 
-        sum_l1 = keras.ops.sum(keras.ops.absolute(y_true - y_pred))
+        mean_l1 = keras.ops.mean(keras.ops.absolute(y_true - y_pred))
 
-        return 0.85 * mean_SSIM + 0.15 * sum_l1
+        return 0.85 * mean_SSIM + 0.15 * mean_l1
 
 @keras.saving.register_keras_serializable(package="MADNet")
 class ReconstructionLoss(keras.losses.Loss):

@@ -1,7 +1,27 @@
 import wandb
 import keras
 import tensorflow as tf
+from src.losses_and_metrics import Bad3, EndPointError
 from src.model_layers import colorize_img
+
+
+def evaluate_batch(model, data, y_pred):
+    """
+    Returns the loss, plus EPE and Bad3 if groundtruth is available, for one batch.
+    Uses its own metric objects, so the metrics of the running epoch aren't affected.
+    """
+    logs = {"loss": model.compute_loss(x=data, y_pred=y_pred, training=False)}
+    if "disp_map" in data:
+        for metric in (EndPointError(), Bad3()):
+            metric.update_state(data["disp_map"], y_pred)
+            logs[metric.name] = metric.result()
+    return {name: float(keras.ops.convert_to_numpy(value)) for name, value in logs.items()}
+
+
+def next_batch(iterator):
+    """Gets a tf.data batch as arrays that every backend accepts."""
+    return {key: keras.ops.convert_to_tensor(value.numpy()) for key, value in next(iterator).items()}
+
 
 class WandBImagesCallback(keras.callbacks.Callback):
     """
@@ -33,25 +53,15 @@ class WandBImagesCallback(keras.callbacks.Callback):
     def on_epoch_end(self, epoch, logs={}):
         if epoch % self.val_epochs == 0:
             if self.training_data is not None:
-                data = next(self.training_data)
+                data = next_batch(self.training_data)
                 input = data
                 disp_map = input.get("disp_map", None)
-                shape = keras.ops.shape(disp_map)
+                shape = keras.ops.shape(input["left_input"])
                 if shape[0] > 1:
                     raise ValueError(f"Received batch_size {shape[0]} for training_data dataset. "
                                      "Please make sure batch size is 1")
                 y_pred = self.model(input)
-                if disp_map is not None:
-                    # Compute loss to allow any stateful loss metrics to update
-                    _ = self.model.compute_loss(x=input, y_pred=y_pred)
-
-                    # Collect metric results by updating metrics manually and reading results
-                    train_logs = {}
-                    for metric in self.model.metrics:
-                        metric.update_state(disp_map, y_pred)
-                        # Use convert_to_numpy to support any backend (tensorflow/jax/torch)
-                        train_logs[metric.name] = keras.ops.convert_to_numpy(metric.result())
-                    wandb.log({"Train": train_logs}, commit=True)
+                wandb.log({"Train": evaluate_batch(self.model, input, y_pred)}, commit=True)
                 train_images_dict = {
                     # Convert tensors to numpy arrays to work across backends
                     "Predicted Disparity": wandb.Image(keras.ops.convert_to_numpy(colorize_img(y_pred, cmap='jet')[0])),
@@ -65,7 +75,7 @@ class WandBImagesCallback(keras.callbacks.Callback):
                 wandb.log({"Train": train_images_dict}, commit=True)
 
             if self.validation_data is not None:
-                data = next(self.validation_data)
+                data = next_batch(self.validation_data)
                 val_x = data
                 val_y = val_x.get("disp_map", None)
                 shape = keras.ops.shape(val_x["left_input"])
@@ -73,15 +83,7 @@ class WandBImagesCallback(keras.callbacks.Callback):
                     raise ValueError(f"Received batch_size {shape[0]} for validation_data dataset. "
                                      "Please make sure batch size is 1")
                 val_y_pred = self.model(val_x)
-                if val_y is not None:
-                    # Compute loss to allow any stateful loss metrics to update
-                    _ = self.model.compute_loss(x=val_x, y_pred=val_y_pred)
-
-                    val_logs = {}
-                    for metric in self.model.metrics:
-                        metric.update_state(val_y, val_y_pred)
-                        val_logs[metric.name] = keras.ops.convert_to_numpy(metric.result())
-                    wandb.log({"Val": val_logs}, commit=True)
+                wandb.log({"Val": evaluate_batch(self.model, val_x, val_y_pred)}, commit=True)
 
                 val_images_dict = {
                     "Predicted Disparity": wandb.Image(keras.ops.convert_to_numpy(colorize_img(val_y_pred, cmap='jet')[0])),
@@ -125,7 +127,7 @@ class TensorboardImagesCallback(keras.callbacks.Callback):
     def on_epoch_end(self, epoch, logs={}):
         if epoch % self.val_epochs == 0:
             if self.training_data is not None:
-                data = next(self.training_data)
+                data = next_batch(self.training_data)
                 input = data
                 disp_map = input.get("disp_map", None)
                 shape = keras.ops.shape(input["left_input"])
@@ -133,21 +135,8 @@ class TensorboardImagesCallback(keras.callbacks.Callback):
                     raise ValueError(f"Received batch_size {shape[0]} for training_data dataset. "
                                      "Please make sure batch size is 1")
                 y_pred = self.model(input)
-                if disp_map is not None:
-                    # Compute loss to allow any stateful loss metrics to update
-                    _ = self.model.compute_loss(x=input, y_pred=y_pred)
-
-                    train_logs = {}
-                    for metric in self.model.metrics:
-                        metric.update_state(disp_map, y_pred)
-                        train_logs["train_" + metric.name] = metric.result()
-                    for key, value in train_logs.items():
-                        # If the logged value is a dict (some metrics return dicts), flatten it
-                        if isinstance(value, dict):
-                            for subk, subv in value.items():
-                                tf.summary.scalar(name=f"{key}/{subk}", data=keras.ops.convert_to_numpy(subv), step=epoch)
-                        else:
-                            tf.summary.scalar(name=key, data=keras.ops.convert_to_numpy(value), step=epoch)
+                for name, value in evaluate_batch(self.model, input, y_pred).items():
+                    tf.summary.scalar(name="train_" + name, data=value, step=epoch)
 
                 tf.summary.image('train_01_predicted_disparity', keras.ops.convert_to_numpy(colorize_img(y_pred, cmap='jet')),
                                  step=epoch, max_outputs=1)
@@ -158,7 +147,7 @@ class TensorboardImagesCallback(keras.callbacks.Callback):
                 tf.summary.image('train_04_right_image', keras.ops.convert_to_numpy(input["right_input"]), step=epoch, max_outputs=1)
 
             if self.validation_data is not None:
-                validation_data = next(self.validation_data)
+                validation_data = next_batch(self.validation_data)
                 val_input = validation_data
                 val_disp_map = val_input.get("disp_map", None)
                 shape = keras.ops.shape(val_input["left_input"])
@@ -166,21 +155,8 @@ class TensorboardImagesCallback(keras.callbacks.Callback):
                     raise ValueError(f"Received batch_size {shape[0]} for validation_data dataset. "
                                      "Please make sure batch size is 1")
                 val_y_pred = self.model(val_input)
-                if val_disp_map is not None:
-                    # Compute loss to allow any stateful loss metrics to update
-                    _ = self.model.compute_loss(x=val_input, y_pred=val_y_pred)
-
-                    val_logs = {}
-                    for metric in self.model.metrics:
-                        metric.update_state(val_disp_map, val_y_pred)
-                        val_logs["val_" + metric.name] = metric.result()
-                    for key, value in val_logs.items():
-                        # Flatten dict-valued metrics
-                        if isinstance(value, dict):
-                            for subk, subv in value.items():
-                                tf.summary.scalar(name=f"{key}/{subk}", data=keras.ops.convert_to_numpy(subv), step=epoch)
-                        else:
-                            tf.summary.scalar(name=key, data=keras.ops.convert_to_numpy(value), step=epoch)
+                for name, value in evaluate_batch(self.model, val_input, val_y_pred).items():
+                    tf.summary.scalar(name="val_" + name, data=value, step=epoch)
 
                 tf.summary.image('val_01_predicted_disparity', keras.ops.convert_to_numpy(colorize_img(val_y_pred, cmap='jet')),
                                  step=epoch, max_outputs=1)
@@ -213,7 +189,7 @@ class TensorboardTestImagesCallback(keras.callbacks.Callback):
 
     def on_test_batch_end(self, batch, logs={}):
         if batch % self.test_steps == 0:
-            data = next(self.testing_data)
+            data = next_batch(self.testing_data)
             input = data
             disp_map = input.get("disp_map", None)
             shape = keras.ops.shape(input["left_input"])
@@ -221,23 +197,14 @@ class TensorboardTestImagesCallback(keras.callbacks.Callback):
                 raise ValueError(f"Received batch_size {shape[0]} for testing_data dataset. "
                                  "Please make sure batch size is 1")
             y_pred = self.model(input)
-            # Compute loss to allow any stateful loss metrics to update
-            _ = self.model.compute_loss(x=input, y_pred=y_pred)
-
-            metric_results = self.model.compute_metrics(x=input, y=None, y_pred=y_pred)
-            test_logs = {"test_" + key: value for key, value in metric_results.items()}
-            for key, value in test_logs.items():
-                # Flatten dict-valued metrics
-                if isinstance(value, dict):
-                    for subk, subv in value.items():
-                        tf.summary.scalar(name=f"{key}/{subk}", data=keras.ops.convert_to_numpy(subv), step=batch)
-                else:
-                    tf.summary.scalar(name=key, data=keras.ops.convert_to_numpy(value), step=batch)
+            for name, value in evaluate_batch(self.model, input, y_pred).items():
+                tf.summary.scalar(name="test_" + name, data=value, step=batch)
             pred_colorized = colorize_img(y_pred, cmap='jet')
             tf.summary.image('test_01_predicted_disparity', keras.ops.convert_to_numpy(pred_colorized),
                              step=batch, max_outputs=20)
-            tf.summary.image('test_02_groundtruth_disparity', keras.ops.convert_to_numpy(colorize_img(disp_map, cmap='jet')),
-                             step=batch, max_outputs=20)
+            if disp_map is not None:
+                tf.summary.image('test_02_groundtruth_disparity', keras.ops.convert_to_numpy(colorize_img(disp_map, cmap='jet')),
+                                 step=batch, max_outputs=20)
             tf.summary.image('test_03_left_image', keras.ops.convert_to_numpy(input["left_input"]), step=batch, max_outputs=20)
             tf.summary.image('test_04_right_image', keras.ops.convert_to_numpy(input["right_input"]), step=batch, max_outputs=20)
             if self.pred_dir is not None:

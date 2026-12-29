@@ -30,10 +30,33 @@ def colorize_img(value, vmin=None, vmax=None, cmap='jet'):
 
     # gather
     color_map = matplotlib.colormaps[cmap]
-    colors = color_map(keras.ops.arange(256))[:, :3]
+    colors = color_map(range(256))[:, :3]
     colors = keras.ops.convert_to_tensor(colors, dtype="float32")
     value = keras.ops.take(colors, indices, axis=0)
     return value
+
+
+@keras.saving.register_keras_serializable(package="MADNet")
+class DisparityConv2D(keras.layers.Conv2D):
+    """
+    Conv2D for the layers that output a disparity (a single filter).
+    With batch size 1, torch can't always backpropagate through a single
+    filter convolution in the channels last memory layout that Keras uses
+    ("slow_conv2d: grad_weight must be contiguous"), so use channels first there.
+    """
+    def convolution_op(self, inputs, kernel):
+        if keras.backend.backend() != "torch":
+            return super().convolution_op(inputs, kernel)
+        outputs = keras.ops.conv(
+            # .contiguous() copies to channels first, transpose is only a view
+            keras.ops.transpose(inputs, (0, 3, 1, 2)).contiguous(),
+            kernel,
+            strides=self.strides,
+            padding=self.padding,
+            dilation_rate=self.dilation_rate,
+            data_format="channels_first",
+        )
+        return keras.ops.transpose(outputs, (0, 2, 3, 1))
 
 
 # https://github.com/philferriere/tfoptflow/blob/bdc7a72e78008d1cd6db46e4667dffc2bab1fe9e/tfoptflow/core_costvol.py
@@ -160,10 +183,17 @@ class BilinearSampler(keras.layers.Layer):
         idx11 = x1_safe + base_y1
 
         ## sample from imgs
-        im00 = keras.ops.take(imgs, keras.ops.cast(idx00, 'int32'))
-        im01 = keras.ops.take(imgs, keras.ops.cast(idx01, 'int32'))
-        im10 = keras.ops.take(imgs, keras.ops.cast(idx10, 'int32'))
-        im11 = keras.ops.take(imgs, keras.ops.cast(idx11, 'int32'))
+        # The indices address whole pixels, so flatten everything except the
+        # channels and gather along the pixel axis.
+        imgs_flat = keras.ops.reshape(imgs, (-1, imgs_shape[3]))
+
+        def gather_pixels(idx):
+            return keras.ops.take(imgs_flat, keras.ops.cast(idx[..., 0], 'int32'), axis=0)
+
+        im00 = gather_pixels(idx00)
+        im01 = gather_pixels(idx01)
+        im10 = gather_pixels(idx10)
+        im11 = gather_pixels(idx11)
 
         w00 = wt_x0 * wt_y0
         w01 = wt_x0 * wt_y1
@@ -268,7 +298,7 @@ class RefinementBlock(keras.layers.Layer):
         self.context4 = keras.layers.Conv2D(filters=96, dilation_rate=8, name="context4", **layer_kwargs)
         self.context5 = keras.layers.Conv2D(filters=64, dilation_rate=16, name="context5", **layer_kwargs)
         self.context6 = keras.layers.Conv2D(filters=32, dilation_rate=1, name="context6", **layer_kwargs)
-        self.context7 = keras.layers.Conv2D(
+        self.context7 = DisparityConv2D(
             filters=1,
             kernel_size=(3, 3),
             dilation_rate=1,
@@ -339,7 +369,7 @@ class StereoEstimatorBlock(keras.layers.Layer):
         self.disp3 = keras.layers.Conv2D(filters=96, name=f"{self.name}_disp3", **layer_kwargs)
         self.disp4 = keras.layers.Conv2D(filters=64, name=f"{self.name}_disp4", **layer_kwargs)
         self.disp5 = keras.layers.Conv2D(filters=32, name=f"{self.name}_disp5", **layer_kwargs)
-        self.disp6 = keras.layers.Conv2D(
+        self.disp6 = DisparityConv2D(
             filters=1,
             kernel_size=(3, 3),
             strides=1,
