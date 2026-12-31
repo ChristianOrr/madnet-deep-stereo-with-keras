@@ -4,6 +4,8 @@ backend: "jax"
 train_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/left"
 train_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/right"
 train_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/left"
+# Groundtruth of the right images (optional). Adds mirrored pairs, which doubles the training data
+train_right_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/right"
 
 # train_left_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/left"
 # train_right_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/right"
@@ -12,9 +14,9 @@ train_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/left"
 val_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/left"
 val_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/right"
 val_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/disparity/left"
-# Folder for the decoded images, created on the first run. Needs 65 GB for this dataset.
+# Folder for the decoded images, created on the first run. Needs 78 GB for this dataset.
 # Set to null to decode the images on the fly (much slower)
-cache_dir: "/mnt/d/datasets/madnet_cache_480x640"
+cache_dir: "/mnt/d/datasets/madnet_cache_480x640_both"
 shuffle: true
 # Set train_disp_dir to null to train without groundtruth (self-supervised).
 # Number of modules updated per step: 6 is full backprop, 1-5 is MAD.
@@ -26,7 +28,7 @@ mad_mode: "random"
 mad_loss: "multiscale"
 search_range: 2
 # Start the same command again to resume an interrupted run
-output_dir: "/home/ubuntu24/repos/madnet-deep-stereo-with-keras/model_weights/flying_things_multiscale/"
+output_dir: "/mnt/d/madnet_runs/long_mirror/"
 weights_path: null
 # Learning rate: linear warmup to lr, then cosine decay to min_lr at the last step
 lr: 1e-3
@@ -46,3 +48,5 @@ epoch_evals: 1
 val_images: 400
 log_tensorboard: true
 augment: true
+# Random zooms and vertical flips. Didn't improve the results on top of the mirrored pairs
+augment_geometry: false

@@ -19,10 +19,16 @@ class StereoDatasetCreator():
         width: desired width of the image (will be reshaped to this width if necessary)
         shuffle: True/False
         (Optional) disp_dir: path to disparity maps folder
+        (Optional) augment_geometry: random vertical flips and random zooms
+        (Optional) right_disp_dir: path to the disparity maps of the right images. With
+            these, half of the samples are mirrored with left and right swapped, which
+            gives a new view with groundtruth. Doubles the amount of training data.
         (Optional) cache_path: file with the decoded and resized images. It's
             created if it doesn't exist. Reading it is much faster than decoding
             the images, but it needs height * width * 8 bytes per stereo pair.
         (Optional) max_samples: only use this many samples, evenly spread over the dataset
+        (Optional) compact: return uint16 images and float16 disparities, which are half
+            the size to send to the GPU. MADNet converts them back to float32.
     Returns:
         object that can be called to return a tf.data.Dataset
         dataset will return values of the form: 
@@ -32,7 +38,7 @@ class StereoDatasetCreator():
     This can prepare MADNet data for training/evaluation and prediction
     """
     def __init__(self, left_dir, right_dir, height, width, batch_size=1, shuffle=False, disp_dir=None, augment=False,
-                 cache_path=None, max_samples=None):
+                 cache_path=None, max_samples=None, compact=False, augment_geometry=False, right_disp_dir=None):
         self.left_dir = left_dir
         self.right_dir = right_dir
         self.disp_dir = disp_dir
@@ -43,6 +49,9 @@ class StereoDatasetCreator():
         self.augment = augment
         self.cache_path = cache_path
         self.max_samples = max_samples
+        self.compact = compact
+        self.augment_geometry = augment_geometry
+        self.right_disp_dir = right_disp_dir
         self._cache_file = None
 
         # These stay tf.constant string tensors (not keras.ops.array, which has no
@@ -52,6 +61,10 @@ class StereoDatasetCreator():
         self.right_names = tf.constant(self._list_files(right_dir))
         if self.disp_dir is not None:
             self.disp_names = tf.constant(self._list_files(disp_dir))
+        if self.right_disp_dir is not None:
+            if self.disp_dir is None:
+                raise ValueError("right_disp_dir also needs disp_dir")
+            self.right_disp_names = tf.constant(self._list_files(right_disp_dir))
 
         # Check that there is a left image for every right image
         self.num_left = len(self.left_names)
@@ -66,6 +79,10 @@ class StereoDatasetCreator():
                                  f"Disparity number: {self.num_disp}. "
                                  f"Left number: {self.num_left}. "
                                  f"Right number: {self.num_right}.")
+        if self.right_disp_dir is not None and len(self.right_disp_names) != self.num_left:
+            raise ValueError(f"Number of right disparity and left/right images do not match. "
+                             f"Right disparity number: {len(self.right_disp_names)}. "
+                             f"Left number: {self.num_left}.")
 
     @staticmethod
     def _list_files(folder):
@@ -189,19 +206,20 @@ class StereoDatasetCreator():
 
         return self._resize_disp(disp_map)
 
-    def _get_disp(self, disp_name):
+    def _get_disp(self, disp_dir, disp_name):
         """
         Reads a disparity file (.pfm or .png) and returns a processed tensor map.
         This version is fully graph-compatible and uses Keras/TensorFlow ops only.
         
         Args:
+            disp_dir: path to the folder of the disparity file.
             disp_name: A scalar string tensor, name of the disparity file.
             
         Returns:
             A tensor disparity map in the format [height, width, 1].
         """
         # Create the full file path using graph-compatible string operations
-        disp_path = tf.strings.join([self.disp_dir, "/", disp_name])
+        disp_path = tf.strings.join([disp_dir, "/", disp_name])
 
         # Check the file extension using tensor-based operations
         # Use regex_full_match because `endswith` is a python string method
@@ -255,11 +273,15 @@ class StereoDatasetCreator():
         disp_map = None  
         if self.disp_dir is not None:
             disp_name = self.disp_names[index]
-            disp_map = self._get_disp(disp_name)
+            disp_map = self._get_disp(str(self.disp_dir), disp_name)
             # restore static shape information so Dataset.element_spec is known
             disp_map = tf.ensure_shape(disp_map, (self.height, self.width, 1))
 
-            return {'left_input': left_image, 'right_input': right_image, "disp_map": disp_map}
+            sample = {'left_input': left_image, 'right_input': right_image, "disp_map": disp_map}
+            if self.right_disp_dir is not None:
+                right_disp_map = self._get_disp(str(self.right_disp_dir), self.right_disp_names[index])
+                sample["right_disp_map"] = tf.ensure_shape(right_disp_map, (self.height, self.width, 1))
+            return sample
         else:
             return {'left_input': left_image, 'right_input': right_image}
 
@@ -268,14 +290,75 @@ class StereoDatasetCreator():
         Returns a single sample, from the cache if there is one, with augmentation applied
         """
         sample = self._load_sample(index) if self.cache_path is None else self._load_cached_sample(index)
+        if self.right_disp_dir is not None:
+            sample = self._random_mirror(sample)
+        if self.augment_geometry:
+            sample = self._random_vertical_flip(self._random_zoom(sample))
         if self.augment:
             for key in ("left_input", "right_input"):
                 sample[key] = self._augment_image(sample[key])
+        if self.compact:
+            sample = {
+                key: tf.cast(value, tf.float16) if key == "disp_map" else self._to_uint16(value)
+                for key, value in sample.items()
+            }
         return sample
+
+    ###########################GEOMETRIC AUGMENTATION##########################
+    def _random_mirror(self, sample):
+        """
+        Mirrors half of the samples. That turns the right camera into the left one,
+        so the images are swapped and the groundtruth is the one of the right image.
+        """
+        mirrored = {
+            "left_input": sample["right_input"][:, ::-1],
+            "right_input": sample["left_input"][:, ::-1],
+            "disp_map": sample["right_disp_map"][:, ::-1],
+        }
+        mirror = tf.random.uniform(()) < 0.5
+        return {key: tf.where(mirror, value, sample[key]) for key, value in mirrored.items()}
+
+    def _random_vertical_flip(self, sample):
+        flip = tf.random.uniform(()) < 0.5
+        return {key: tf.where(flip, value[::-1], value) for key, value in sample.items()}
+
+    def _random_zoom(self, sample):
+        """Zooms in on a random part of half of the samples, up to 1.5 times plus some stretching."""
+        zoom = tf.exp(tf.random.uniform((), 0.0, np.log(1.5)))
+        stretch = tf.exp(tf.random.uniform((), -0.1, 0.1))
+        zoom_y, zoom_x = tf.maximum(zoom / stretch, 1.0), tf.maximum(zoom * stretch, 1.0)
+        return tf.cond(
+            tf.random.uniform(()) < 0.5,
+            lambda: self._zoom(sample, zoom_y, zoom_x, tf.random.uniform(()), tf.random.uniform(())),
+            lambda: sample
+        )
+
+    def _zoom(self, sample, zoom_y, zoom_x, position_y, position_x):
+        # The same box for both images, so the disparities only change with the horizontal zoom
+        top, left = position_y * (1.0 - 1.0 / zoom_y), position_x * (1.0 - 1.0 / zoom_x)
+        box = [[top, left, top + 1.0 / zoom_y, left + 1.0 / zoom_x]]
+        zoomed = {}
+        for key, value in sample.items():
+            is_disp = key == "disp_map"
+            value = tf.image.crop_and_resize(
+                value[None], box, [0], (self.height, self.width), method="nearest" if is_disp else "bilinear")[0]
+            zoomed[key] = tf.ensure_shape(value * zoom_x if is_disp else value, sample[key].shape)
+        return zoomed
+
+    @staticmethod
+    def _to_uint16(image):
+        # Covers [-0.5, 1.5], since augmented images can be a bit outside of [0, 1].
+        # Clipping or uint8 would create pixels with exactly equal channels, and
+        # those get huge gradients in the first normalization layers of MADNet.
+        return tf.cast(tf.round((image + 0.5) * (65535.0 / 2.0)), tf.uint16)
+
+    @staticmethod
+    def _to_uint8(image):
+        return tf.cast(tf.round(tf.clip_by_value(image, 0.0, 1.0) * 255.0), tf.uint8)
 
     ################################CACHE######################################
     def _cache_info(self):
-        return {
+        info = {
             "left_dir": str(self.left_dir),
             "right_dir": str(self.right_dir),
             "disp_dir": None if self.disp_dir is None else str(self.disp_dir),
@@ -283,6 +366,14 @@ class StereoDatasetCreator():
             "width": self.width,
             "samples": self.num_left,
         }
+        if self.right_disp_dir is not None:
+            info["right_disp_dir"] = str(self.right_disp_dir)
+        return info
+
+    def _disp_keys(self):
+        if self.disp_dir is None:
+            return []
+        return ["disp_map"] if self.right_disp_dir is None else ["disp_map", "right_disp_map"]
 
     def _prepare_cache(self):
         """Opens the cache, creates it first if it doesn't exist yet"""
@@ -307,11 +398,10 @@ class StereoDatasetCreator():
         def encode(index):
             sample = self._load_sample(index)
             parts = [
-                tf.cast(tf.round(tf.clip_by_value(sample[key], 0.0, 1.0) * 255.0), tf.uint8)
+                self._to_uint8(sample[key])
                 for key in ("left_input", "right_input")
             ]
-            if self.disp_dir is not None:
-                parts.append(tf.cast(sample["disp_map"], tf.float16))
+            parts += [tf.cast(sample[key], tf.float16) for key in self._disp_keys()]
             return tuple(parts)
 
         ds = tf.data.Dataset.range(self.num_left).map(encode, num_parallel_calls=os.cpu_count())
@@ -328,7 +418,8 @@ class StereoDatasetCreator():
     def _load_cached_sample(self, index):
         image_size = self.height * self.width * 3
         # The disparities are float16, so 2 bytes per pixel
-        record_size = 2 * image_size + (0 if self.disp_dir is None else self.height * self.width * 2)
+        disp_size = self.height * self.width * 2
+        record_size = 2 * image_size + len(self._disp_keys()) * disp_size
 
         def read(i):
             return np.frombuffer(os.pread(self._cache_file, record_size, int(i) * record_size), np.uint8)
@@ -340,9 +431,10 @@ class StereoDatasetCreator():
             return tf.cast(pixels, tf.float32) / 255.0
 
         sample = {"left_input": image(0), "right_input": image(image_size)}
-        if self.disp_dir is not None:
-            disp_map = tf.bitcast(tf.reshape(record[2 * image_size:], (-1, 2)), tf.float16)
-            sample["disp_map"] = tf.cast(tf.reshape(disp_map, (self.height, self.width, 1)), tf.float32)
+        for i, key in enumerate(self._disp_keys()):
+            start = 2 * image_size + i * disp_size
+            disp_map = tf.bitcast(tf.reshape(record[start:start + disp_size], (-1, 2)), tf.float16)
+            sample[key] = tf.cast(tf.reshape(disp_map, (self.height, self.width, 1)), tf.float32)
         return sample
 
     def __call__(self):

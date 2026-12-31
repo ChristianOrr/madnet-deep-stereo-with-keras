@@ -168,6 +168,17 @@ class MADNet(keras.Model):
         image = keras.ops.zeros((1, *shape[1:]))
         self({"left_input": image, "right_input": image})
 
+    @staticmethod
+    def _to_float32(x):
+        """Converts batches from StereoDatasetCreator(compact=True), others stay the same"""
+        out = {}
+        for key, value in x.items():
+            # Keras converts uint16 to int32 on the torch backend
+            is_uint16 = keras.backend.standardize_dtype(value.dtype) in ("uint16", "int32")
+            value = keras.ops.cast(value, "float32")
+            out[key] = value * (2.0 / 65535.0) - 0.5 if is_uint16 else value
+        return out
+
     def _is_self_supervised(self, x):
         # SSIMLoss compares images, so with it groundtruth is only used for the metrics
         return "disp_map" not in x or isinstance(self.loss, SSIMLoss)
@@ -178,6 +189,7 @@ class MADNet(keras.Model):
             1. Training without groundtruth disparity. (self-supervised training)
             2. Loss is reduced for batch sizes larger than 1.
         """
+        x = self._to_float32(x)
         if self._is_self_supervised(x):
             # Self-supervised: use image reprojection (left image vs warped right)
             return x["left_input"], self.warp_block([x["right_input"], y_pred])
@@ -201,7 +213,7 @@ class MADNet(keras.Model):
             # EPE and Bad3 are disparity errors, so they are undefined without
             # groundtruth. Only report the (self-supervised) loss.
             return {m.name: m.result() for m in self.metrics if m.name == "loss"}
-        return super().compute_metrics(x, x["disp_map"], y_pred, sample_weight)
+        return super().compute_metrics(x, self._to_float32(x)["disp_map"], y_pred, sample_weight)
 
     ###########################MODULAR ADAPTATION (MAD)########################
     def _module_variables(self):
@@ -475,6 +487,7 @@ class MADNet(keras.Model):
         maybe_stop = keras.ops.stop_gradient if isolate_modules else lambda x: x
 
         # left and right image inputs are set to the same resolution
+        inputs = self._to_float32(inputs)
         left_input = inputs["left_input"]
         right_input = inputs["right_input"]
 

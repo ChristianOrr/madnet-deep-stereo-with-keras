@@ -25,14 +25,14 @@ STEREO = {"left_input": _images[:, :, :128], "right_input": _images[:, :, 4:132]
 STEREO_GT = {**STEREO, "disp_map": np.full((2, 64, 128, 1), 4.0, "float32")}
 
 
-def make_model(num_adapt_modules, mad_mode="sequential", supervised=False, mad_loss="final"):
+def make_model(num_adapt_modules, mad_mode="sequential", supervised=False, mad_loss="final", optimizer=None):
     model = MADNet(num_adapt_modules=num_adapt_modules, mad_mode=mad_mode, mad_loss=mad_loss)
     y_pred = model(as_tensors(STEREO))
     image, flow = np.zeros((1, 8, 8, 4), "float32"), np.zeros((1, 8, 8, 1), "float32")
     model.warp_block([image, flow])
     model.M6.warp_image_block([image, flow])
     model.compile(
-        optimizer=keras.optimizers.AdamW(1e-3),
+        optimizer=optimizer or keras.optimizers.AdamW(1e-3),
         loss=ReconstructionLoss() if supervised else SSIMLoss(),
         metrics=[EndPointError(), Bad3()],
     )
@@ -141,6 +141,26 @@ def full_prediction(model, weights):
     return y_pred
 
 
+def test_compact_data():
+    compact = {k: StereoDatasetCreator._to_uint16(v).numpy() for k, v in STEREO.items()}
+    compact["disp_map"] = STEREO_GT["disp_map"].astype("float16")
+    normal = {k: values([v])[0] for k, v in MADNet._to_float32(as_tensors(compact)).items()}
+    for k, v in STEREO_GT.items():
+        assert normal[k].dtype == "float32"
+        np.testing.assert_allclose(normal[k], v, atol=2e-5)
+    for data in (("left_input", "right_input", "disp_map"), ("left_input", "right_input")):
+        # Adam amplifies rounding noise in the gradients, SGD doesn't
+        first, second = (make_model(6, supervised="disp_map" in data, mad_loss="multiscale",
+                                    optimizer=keras.optimizers.SGD(1e-3)) for _ in range(2))
+        second.set_weights(first.get_weights())
+        before = values(first.trainable_variables)
+        a, b = (fit(m, {k: d[k] for k in data}, 1) for m, d in ((first, compact), (second, normal)))
+        np.testing.assert_allclose(a["loss"], b["loss"], rtol=1e-5)
+        assert_same_update(values(first.trainable_variables), values(second.trainable_variables), before)
+    evaluated = [m.evaluate(tf.data.Dataset.from_tensors(d), verbose=0) for m, d in ((second, compact), (second, normal))]
+    np.testing.assert_allclose(*evaluated, rtol=1e-5)
+
+
 def test_data_loader():
     with tempfile.TemporaryDirectory() as folder:
         rng = np.random.default_rng(0)
@@ -172,12 +192,54 @@ def test_data_loader():
         # Every epoch has a new order
         assert order[:8] != order[8:]
         assert len(load(max_samples=4)) == 4
+        # The augmentation goes outside of [0, 1], that must survive the compact format
+        image = tf.constant([[[-0.3, 0.0, 1.3]]])
+        np.testing.assert_allclose(StereoDatasetCreator._to_uint16(image).numpy() * (2 / 65535) - 0.5, image, atol=2e-5)
         assert load(augment=True)[0]["left_input"].shape == (2, 32, 64, 3)
         try:
             StereoDatasetCreator(f"{folder}/left", f"{folder}/right", 16, 32, cache_path=f"{folder}/c.bin")()
         except ValueError:
             return
         raise AssertionError("A cache with other settings should be rejected")
+
+
+def test_geometric_augmentation():
+    # A smooth scene where the groundtruth of both views is known: x_right = x_left - d
+    height, width, d = 64, 128, 6.0
+    y, x = np.mgrid[0:height, 0:width].astype("float32")
+
+    def scene(x):
+        return np.stack([np.sin(x / 7 + y / 11), np.cos(x / 9 - y / 5), np.sin(x / 13 + y / 17)], -1).astype("float32")
+
+    sample = {"left_input": scene(x), "right_input": scene(x + d)}
+    sample.update({key: np.full((height, width, 1), d, "float32") for key in ("disp_map", "right_disp_map")})
+    sample = {key: tf.constant(value) for key, value in sample.items()}
+    with tempfile.TemporaryDirectory() as folder:
+        creator = StereoDatasetCreator(folder, folder, height, width)
+
+    def check(result, message):
+        left, right, disp = (result[key].numpy() for key in ("left_input", "right_input", "disp_map"))
+        position = x - disp[..., 0]
+        low = np.clip(np.floor(position), 0, width - 2).astype(int)
+        part = (position - low)[..., None]
+        rows = y.astype(int)
+        warped = right[rows, low] * (1 - part) + right[rows, low + 1] * part
+        error = np.abs(warped - left)[position >= 0].mean()
+        assert error < 0.01 and np.abs(right - left).mean() > 0.1, (message, error)
+
+    original = {key: value for key, value in sample.items() if key != "right_disp_map"}
+    check(original, "original")
+    zoomed = creator._zoom(original, 1.2, 1.5, 0.3, 0.8)
+    np.testing.assert_allclose(zoomed["disp_map"], 1.5 * d, rtol=1e-5)
+    check(zoomed, "zoom")
+    changed = 0
+    for i in range(20):
+        mirrored = creator._random_mirror(sample)
+        assert set(mirrored) == set(original)
+        result = creator._random_vertical_flip(creator._random_zoom(mirrored))
+        check(result, i)
+        changed += not np.array_equal(mirrored["left_input"], original["left_input"])
+    assert 0 < changed < 20
 
 
 def test_module_loss_trains_each_module_on_its_own_disparity():

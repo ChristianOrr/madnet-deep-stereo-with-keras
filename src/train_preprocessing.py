@@ -130,13 +130,18 @@ def run_train(args):
         )
 
     # Get datasets for training and callbacks
-    train_kwargs = {"shuffle": args.shuffle, "augment": args.augment}
-    train_ds = make_dataset("train", batch_size=args.batch_size, **train_kwargs)().repeat()
+    train_kwargs = {
+        "shuffle": args.shuffle,
+        "augment": args.augment,
+        "augment_geometry": args.augment_geometry,
+        "right_disp_dir": args.train_right_disp_dir
+    }
+    train_ds = make_dataset("train", batch_size=args.batch_size, compact=args.compact_transfer, **train_kwargs)().repeat()
     train_callback_ds = make_dataset("train", batch_size=1, **train_kwargs)().repeat()
     val_ds, val_callback_ds = None, None
     if perform_val:
         # The same images every time, so that the epochs can be compared
-        val_dataset = make_dataset("val", max_samples=args.val_images)
+        val_dataset = make_dataset("val", max_samples=args.val_images, compact=args.compact_transfer)
         num_val = min(args.val_images or val_dataset.num_left, val_dataset.num_left)
         val_dataset.batch_size = min(args.batch_size, num_val)
         val_ds = val_dataset()
