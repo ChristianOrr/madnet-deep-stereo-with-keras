@@ -32,7 +32,7 @@ They also learn the same way. This is the error while training on KITTI images, 
 
 Every step uses different images, so the error goes up and down. The point is that it does so equally. The same [tests](tests/test_mad.py) also pass with all three backends.
 
-**Using the previous version?** The weights of the TensorFlow 2 code are still on [huggingface](https://huggingface.co/ChristianOrr/madnet_keras), but they only work with that version of the code.
+**Using the previous version?** The TensorFlow 2 code is still available under the tag [v1-tensorflow2](https://github.com/ChristianOrr/madnet-deep-stereo-with-keras/tree/v1-tensorflow2). Its weights are still on [huggingface](https://huggingface.co/ChristianOrr/madnet_keras), but they only work with that version of the code.
 
 ## Introduction
 MADNet is a deep stereo depth estimation model. Its key defining features are:
