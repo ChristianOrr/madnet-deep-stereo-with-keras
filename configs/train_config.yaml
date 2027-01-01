@@ -1,4 +1,5 @@
-# Configuration for training MADNet. Values populated from .vscode/launch.json.
+# Training from scratch on FlyingThings3D, used for the published weights:
+# flyingthings is best.keras (epoch 145) and flyingthings_general is epoch-0050.keras
 # Keras backend to train with: "jax", "tensorflow" or "torch"
 backend: "jax"
 train_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/left"
@@ -6,10 +7,6 @@ train_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/right"
 train_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/left"
 # Groundtruth of the right images (optional). Adds mirrored pairs, which doubles the training data
 train_right_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/right"
-
-# train_left_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/left"
-# train_right_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/right"
-# train_disp_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/disparity/left"
 
 val_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/left"
 val_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/right"

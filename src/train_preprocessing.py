@@ -5,10 +5,10 @@ import sys
 import tensorflow as tf
 import keras
 from src.madnet import MADNet
+from src.pretrained import load_pretrained
 from src.preprocessing import StereoDatasetCreator
 from src.losses_and_metrics import Bad3, EndPointError, ReconstructionLoss, SSIMLoss
 from src.callbacks import TensorboardImagesCallback
-from keras.src.utils import file_utils
 
 
 def best_logged_value(csv_path, name):
@@ -59,26 +59,7 @@ def run_train(args):
     dummy_flow = keras.ops.zeros((1, 8, 8, 1))
     _ = model.warp_block([dummy_img, dummy_flow])
     _ = model.M6.warp_image_block([dummy_img, dummy_flow])
-    pretrained_weights = {"synthetic", "kitti", "tf1_conversion_synthetic", "tf1_conversion_kitti"}
-    
-    if args.weights_path is None:
-        pass
-    elif not (args.weights_path in pretrained_weights or file_utils.exists(args.weights_path)):
-        raise ValueError(
-            "The `weights` argument should be either "
-            "`None` (random initialization), "
-            "`synthetic` or `kitti`, "
-            "or the path to the weights file to be loaded."
-        )
-    elif args.weights_path in pretrained_weights:
-        pretrained_models_url = "https://huggingface.co/ChristianOrr/madnet_keras/resolve/main/"
-        model_name = "madnet_" + args.weights_path + ".h5"
-        weight_path = pretrained_models_url + args.weights_path + ".h5"
-        weights_path = keras.utils.get_file(model_name, weight_path, cache_subdir='models')
-        model.load_weights(weights_path, by_name=True)        
-
-    elif args.weights_path is not None:
-        model.load_weights(args.weights_path)  
+    load_pretrained(model, args.weights_path)
 
     # Linear warmup, then cosine decay to min_lr at the end of the last epoch
     learning_rate = keras.optimizers.schedules.CosineDecay(

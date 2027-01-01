@@ -6,7 +6,8 @@ num_adapt: 0
 mad_mode: "random"
 # Loss for MAD: "final" (final disparity loss), "multiscale" (all the disparities) or "module" (a loss per module)
 mad_loss: "final"
-weights_path: "./model_weights/flying_things/epoch-0001.keras"
+# "flyingthings_general" (new images), "kitti" (driving), "flyingthings" (for finetuning) or a path
+weights_path: "flyingthings_general"
 # dataset: "kitti"
 height: 480
 width: 640
