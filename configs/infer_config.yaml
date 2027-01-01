@@ -1,0 +1,20 @@
+left_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/left"
+right_dir: "/mnt/d/datasets/kitti_2015_and_2012/training/right"
+# Modules adapted per batch while predicting: 0 is no adaptation, 1-5 is MAD, 6 is full backprop
+num_adapt: 0
+# Module selection for MAD: "random" or "sequential"
+mad_mode: "random"
+# Loss for MAD: "final" (final disparity loss), "multiscale" (all the disparities) or "module" (a loss per module)
+mad_loss: "final"
+# "flyingthings_general" (new images), "kitti" (driving), "flyingthings" (for finetuning) or a path
+weights_path: "flyingthings_general"
+# dataset: "kitti"
+height: 480
+width: 640
+batch_size: 10
+output_path: null
+save_output: false
+lr: 0.0001
+steps: null
+show_pred: false
+search_range: 2

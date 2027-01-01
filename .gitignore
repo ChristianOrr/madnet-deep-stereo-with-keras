@@ -1,7 +1,7 @@
 .vscode
 /env
 /venv
-/wandb
+.venv
 temp.py
 .idea
 __pycache__
@@ -12,5 +12,6 @@ __pycache__
 *.json
 Demo/*/*
 *.txt
-sweep_config.yaml
 run_commands.txt
+model_weights
+*.egg-info/

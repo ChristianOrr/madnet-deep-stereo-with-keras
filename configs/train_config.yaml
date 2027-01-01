@@ -1,0 +1,49 @@
+# Training from scratch on FlyingThings3D, used for the published weights:
+# flyingthings is best.keras (epoch 145) and flyingthings_general is epoch-0050.keras
+# Keras backend to train with: "jax", "tensorflow" or "torch"
+backend: "jax"
+train_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/left"
+train_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/image_clean/right"
+train_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/left"
+# Groundtruth of the right images (optional). Adds mirrored pairs, which doubles the training data
+train_right_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/train/disparity/right"
+
+val_left_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/left"
+val_right_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/image_clean/right"
+val_disp_dir: "/mnt/d/datasets/FlyingThings3D_subset/val/disparity/left"
+# Folder for the decoded images, created on the first run. Needs 78 GB for this dataset.
+# Set to null to decode the images on the fly (much slower)
+cache_dir: "/mnt/d/datasets/madnet_cache_480x640_both"
+shuffle: true
+# Set train_disp_dir to null to train without groundtruth (self-supervised).
+# Number of modules updated per step: 6 is full backprop, 1-5 is MAD.
+num_adapt_modules: 6
+# Module selection for MAD: "random" or "sequential"
+mad_mode: "random"
+# "multiscale" (weighted sum of the losses of all the disparities, best for training from scratch),
+# "final" (final disparity loss) or "module" (a separate loss per module)
+mad_loss: "multiscale"
+search_range: 2
+# Start the same command again to resume an interrupted run
+output_dir: "/mnt/d/madnet_runs/long_mirror/"
+weights_path: null
+# Learning rate: linear warmup to lr, then cosine decay to min_lr at the last step
+lr: 1e-3
+min_lr: 1e-5
+warmup_steps: 1000
+weight_decay: 1e-4
+height: 480
+width: 640
+batch_size: 8
+# 200 epochs * 5000 steps * batch size 8 = 8 million stereo pairs
+num_epochs: 200
+epoch_steps: 5000
+# Steps between checkpoints. The best one is also saved as best.keras
+save_freq: 50000
+# Epochs between validations, and the number of validation images (null for all)
+epoch_evals: 1
+val_images: 400
+log_tensorboard: true
+augment: true
+# Random zooms and vertical flips. Didn't improve the results on top of the mirrored pairs
+augment_geometry: false
