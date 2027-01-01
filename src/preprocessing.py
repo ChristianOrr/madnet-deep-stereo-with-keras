@@ -27,6 +27,7 @@ class StereoDatasetCreator():
             created if it doesn't exist. Reading it is much faster than decoding
             the images, but it needs height * width * 8 bytes per stereo pair.
         (Optional) max_samples: only use this many samples, evenly spread over the dataset
+        (Optional) drop_remainder: leave out the last batch if it's smaller than batch_size
         (Optional) compact: return uint16 images and float16 disparities, which are half
             the size to send to the GPU. MADNet converts them back to float32.
     Returns:
@@ -38,7 +39,8 @@ class StereoDatasetCreator():
     This can prepare MADNet data for training/evaluation and prediction
     """
     def __init__(self, left_dir, right_dir, height, width, batch_size=1, shuffle=False, disp_dir=None, augment=False,
-                 cache_path=None, max_samples=None, compact=False, augment_geometry=False, right_disp_dir=None):
+                 cache_path=None, max_samples=None, compact=False, augment_geometry=False, right_disp_dir=None,
+                 drop_remainder=True):
         self.left_dir = left_dir
         self.right_dir = right_dir
         self.disp_dir = disp_dir
@@ -52,6 +54,7 @@ class StereoDatasetCreator():
         self.compact = compact
         self.augment_geometry = augment_geometry
         self.right_disp_dir = right_disp_dir
+        self.drop_remainder = drop_remainder
         self._cache_file = None
 
         # These stay tf.constant string tensors (not keras.ops.array, which has no
@@ -453,6 +456,6 @@ class StereoDatasetCreator():
             indexes_ds = indexes_ds.shuffle(buffer_size=len(indexes), reshuffle_each_iteration=True)
 
         ds = indexes_ds.map(self._process_single_batch, num_parallel_calls=os.cpu_count())
-        ds = ds.batch(batch_size=self.batch_size, drop_remainder=True)
+        ds = ds.batch(batch_size=self.batch_size, drop_remainder=self.drop_remainder)
         ds = ds.prefetch(buffer_size=4)
         return ds

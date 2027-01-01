@@ -1,22 +1,52 @@
-# TensorFlow 2 / Keras Implementation of MADNet
+# Keras 3 Implementation of MADNet
+## Important Update: Migrated to Keras 3
+The migration from TensorFlow 2 to Keras 3 is complete. The same code now trains, predicts and adapts online with **JAX, TensorFlow or PyTorch**, and there are new pretrained models for it.
+
+**Why this matters**
+- **Use the framework you already have.** You can switch with one setting, and the same weights file works with all three.
+- **Not tied to one framework.** The previous version only worked with TensorFlow 2, and its dependencies were getting outdated.
+- **Online adaptation is no longer limited to eager mode.** MAD, which adapts only some of the modules, is now compiled with JAX and TensorFlow.
+
+**How the multi-backend support works**
+
+The model, losses, metrics and image warping are written once with `keras.ops`, so they're the same for every backend. Keras handles normal training, but its training step always updates the whole model, and MAD needs to update only some of the modules. That part has its own training step for each backend: `jax.vjp`, `tf.GradientTape` and `torch.autograd`. Each step only calculates the gradients of the selected modules. TensorFlow's `tf.data` loads the images for all three.
+
+**Does it give the same results?**
+
+The pretrained models have practically the same error (EPE in pixels) with each backend:
+
+| Model | Images | JAX | TensorFlow | PyTorch |
+|---|---|---|---|---|
+| `flyingthings` | 100 from FlyingThings3D | 1.2324 | 1.2321 | 1.2321 |
+| `flyingthings_general` | 100 from FlyingThings3D | 1.3856 | 1.3857 | 1.3857 |
+| `kitti` | 40 from KITTI | 0.6839 | 0.6836 | 0.6836 |
+
+They also learn the same way. This is the error while training on KITTI images, starting from the same weights:
+
+| Training step | JAX | TensorFlow | PyTorch |
+|---|---|---|---|
+| 1 | 2.2251 | 2.2251 | 2.2251 |
+| 5 | 3.2771 | 3.2763 | 3.2762 |
+| 10 | 1.5221 | 1.5221 | 1.5220 |
+| Prediction after training | 2.3953 | 2.3953 | 2.3953 |
+
+Every step uses different images, so the error goes up and down. The point is that it does so equally. The same [tests](tests/test_mad.py) also pass with all three backends.
+
+**Using the previous version?** The weights of the TensorFlow 2 code are still on [huggingface](https://huggingface.co/ChristianOrr/madnet_keras), but they only work with that version of the code.
+
 ## Introduction
 MADNet is a deep stereo depth estimation model. Its key defining features are:
  1. It has a light-weight architecture which means it has low latency.
  2. It supports self-supervised training, so it can be conveniently adapted in the field with no training data. 
  3. It's a stereo depth model, which means it's capable of high accuracy.
 
-This code is an implementation of MADNet in TensorFlow 2 / Keras. MADNet was created using the Keras Functional API and the Subclassed API. The subclassed method was abandoned due to having poor optimization. Due to great support from Keras the Functional method has following features:
- 1. Good optimization. 
- 2. High level Keras methods (.fit, .predict and .evaluate).
- 3. Little boilerplate code.
- 4. Decent support from external packages (like Weights and Biases). 
- 5. Callbacks.
+This code is an implementation of MADNet in Keras 3. Training and inferencing work with the JAX, TensorFlow and PyTorch backends.
 
-### MADNet Functional API Capabilities
-- Training using groundtruth and without groundtruth (self-supervised) with the .fit method. 
-- Inferencing without adaptation and with full MAD adaptation with the .predict method. 
-- MAD inferencing (adapting between 1-5 modules) has support with some limitations. It doesn't support graph tracing, so eager mode must be on when using .predict in this mode. The MAD mode options are "random" (randomly select the modules) and "sequential" (select modules in order). 
-- MAD++ isnt currently implemented. 
+### Capabilities
+- Training with groundtruth and without groundtruth (self-supervised) with the .fit method. 
+- Inferencing without adaptation, with full MAD (all 6 modules) and with MAD (1-5 modules) with the .predict method, or one frame at a time with .adapt_step for live streams.
+- The modules for MAD are selected randomly or sequentially.
+- MAD++ isn't currently implemented. 
 
 ### Supplementary Material
 - Pretrained model weights and training info: [madnet_keras](https://huggingface.co/ChristianOrr/madnet_keras)
@@ -34,147 +64,100 @@ Deep convolutional neural networks trained end-to-end are the undisputed state-o
 
 
 ## Requirements
-This software has been developed and tested with python 3.9 and tensorflow 2.8. All required packages can be installed using pip and requirements.txt
+Python 3.12 or newer. Install the packages with [uv](https://docs.astral.sh/uv/) from the root of the repository:
 
+```bash
+uv sync
 ```
-pip3 install -r requirements.txt
-```
+
+This installs all three backends. TensorFlow is always needed, since it loads the images. To use another PyTorch build, change its source in `pyproject.toml`.
+
+The backend is set with `backend` in the training configs, or with the `KERAS_BACKEND` environment variable everywhere else.
 
 ## Pretrained Weights
-Pretrained weights from flyingthings-3d and kitti datasets are available in the huggingface repo: [madnet_keras](https://huggingface.co/ChristianOrr/madnet_keras). Note that it's not necessary to manually download the weights. The weights can be automatically downloaded and loaded into the model by specifying "kitti" or "synthetic" for the --weights_path parameter while training or inferencing.
+The weights are in the huggingface repo: [madnet_keras](https://huggingface.co/ChristianOrr/madnet_keras). They're downloaded automatically when you use one of these names for `weights_path` in a config:
+
+| Name | Use it for | FlyingThings3D EPE | KITTI EPE |
+|---|---|---|---|
+| `flyingthings` | Finetuning on your own data | **1.34** | 4.41 |
+| `flyingthings_general` | New images, without finetuning | 1.48 | 1.71 |
+| `kitti` | Driving scenes | 2.70 | **0.68** |
+
+The EPE is the average error in pixels at 640x480, on 4,248 validation pairs of FlyingThings3D and 40 held back pairs of KITTI 2012 and 2015. The KITTI pairs weren't used for training, but they were used to select the best epoch of the `kitti` model. These aren't official KITTI benchmark scores.
 
 ## Data Preparation
 For the training and inferencing scripts to function the data needs to be prepared in the following way. For supervised training the left rectified, right rectified and groundtruth is needed. Optionally for validation, the rectified left, rectified right and groundtruth can also be used during supervised training. Note that Bad3 and EPE metrics can only be provided if groundtruth is available. Each file needs to be placed in its own folder with the same filename, since the left, right and groundtruth is matched based on the order they are placed in the folder. For unsupervised training / inferencing the same method is used but only left and right rectified images are needed. If you would like to load the images using a different method (like from a CSV file) you will need to update the StereoDatasetCreator class with your own code in the preprocessing.py script.  
 
 Note: The stereo images need to be rectified for both supervised and unsupervised training and inferencing. If you don't have rectified stereo images or don't know what that is, don't worry, I have created a notebook to show you how to calibrate and rectify your stereo images  [here](https://colab.research.google.com/github/ChristianOrr/stereo-camera-calibration/blob/main/stereo_calibration.ipynb).
 
-## MADNet Training
-Two training options are available, supervised training (with groundtruth disparity) and unsupervised training (no groundtruth disparity). Its recommended to either use pretrained weights or perform supervised training on the model before performing unsupervised training on your dataset. Alternatively fine-tuning on the model can be performed while inferencing. Examples for both training methods are listed below:
-1. Supervised Training
-   ```bash
-   python3 train.py \
-   --train_left_dir /path/to/left/train_images \
-   --train_right_dir /path/to/right/train_images \
-   --train_disp_dir /path/to/right/train_images \
-   -o /path/to/output/trained_model \
-   --height 480 \
-   --width 640 \
-   --batch_size 1 \
-   --num_epochs 500 \
-   --epoch_steps 1000 \
-   --save_freq 1000 \
-   --log_tensorboard \
-   --val_left_dir /path/to/left/val_images \
-   --val_right_dir /path/to/right/val_images \
-   --val_disp_dir /path/to/right/val_images \
-   --weights_path kitti 
-   ```
-2. Un-Supervised Training
-   ```bash
-   python3 train.py \
-   --train_left_dir /path/to/left/train_images \
-   --train_right_dir /path/to/right/train_images \
-   -o /path/to/output/trained_model \
-   --height 480 \
-   --width 640 \
-   --batch_size 1 \
-   --num_epochs 500 \
-   --epoch_steps 1000 \
-   --save_freq 1000 \
-   --log_tensorboard \
-   --weights_path kitti 
-   ```
-## Weights and Biases 
-### Training    
-Logging training to wandb is also an option. The training parameters are the same as above, but an additional --dataset_name parameter is available for logging the dataset. To log training to wandb just run the command above but use the train_wandb.py script instead. You will be prompted to login to your wandb account, after you've logged in the training run will automaticallly start uploading the training results to wandb.   
+## Training
+Two training options are available, supervised training (with groundtruth disparity) and self-supervised training (no groundtruth disparity). It's recommended to start from the pretrained weights, or to do supervised training first, before doing self-supervised training on your own dataset.
 
-### Sweeps
-Hyperparameter sweeps are also supported using wandb. To perform a sweep you need to first create a sweep config file. See sweep_config_example.yaml for an example of how the sweep config must look. Once you've created your sweep config, initialize the sweep with the command below:
-```commandline
-wandb sweep sweep_config.yaml
-```
-This command will print out a sweep ID, which includes the entity name and project name. Copy that to use in the next step! In a shell on your own machine, run the wandb agent command:
-```commandline
-wandb agent <USERNAME/PROJECTNAME/SWEEPID>
-```
-The sweep should start immediately.
+Everything is set in a config file, including the dataset folders, the backend and the weights to start from:
 
-For further details on sweeps see the wandb site: [sweeps quickstart](https://docs.wandb.ai/guides/sweeps/quickstart)
+```bash
+python scripts/train.py --config configs/train_config.yaml
+```
+
+Leave out the groundtruth folder in the config to train self-supervised. The best epoch, the history and the TensorBoard logs are saved in the output folder. If a training gets interrupted, run the same command again to continue it.
+
+### How the pretrained models were trained
+Both trainings ran on a single RTX 4070 Ti SUPER. The exact parameters are in the configs.
+
+- **FlyingThings3D** ([train_config.yaml](configs/train_config.yaml)): trained from scratch on 8 million stereo pairs in about 28 hours. Half of the pairs were mirrored, with left and right swapped, which doubles the number of different training pairs. `flyingthings` is the best epoch and `flyingthings_general` is an earlier one, which handles new scenes better.
+- **KITTI** ([train_config_kitti.yaml](configs/train_config_kitti.yaml)): finetuned from `flyingthings` on 354 pairs of KITTI 2012 and 2015, also with mirrored pairs. The best epoch was reached after about 12 minutes.
+
+KITTI needs some preparation first: [split_kitti.py](scripts/split_kitti.py) creates the same training and validation split, and [make_right_disparity.py](scripts/make_right_disparity.py) creates the groundtruth for the mirrored pairs. Both explain how to run them at the top of the file.
 
 ## Inferencing / Online Adaptation
-Inferencing can be performed using full MAD (adapt all modules), MAD (adapt 1-5 modules), or inferencing only. Examples of performing these three options are shown below:
+The [inference notebook](notebooks/inference.ipynb) predicts the disparity maps for a folder of stereo images. Choose your image folders, the model and the type of adaptation in [infer_config.yaml](configs/infer_config.yaml), then run the notebook from top to bottom. It can show the disparity maps and save the adapted model.
 
-1. Full MAD
-   ```bash
-   python3 inferencing.py \
-   --left_dir /path/to/left/rectified_images \
-   --right_dir /path/to/right/rectified_images \
-   --num_adapt 6 \
-   -o /path/to/save/adapted_model \
-   --weights_path /path/to/pretrained/model \
-   --height 480 \
-   --width 640 \
-   --batch_size 1
-   ```
-2. MAD
-   ```bash
-   python3 inferencing.py \
-   --left_dir /path/to/left/rectified_images \
-   --right_dir /path/to/right/rectified_images \
-   --num_adapt 1 \
-   --mad_mode random
-   -o /path/to/save/adapted_model \
-   --weights_path /path/to/pretrained/model \
-   --height 480 \
-   --width 640 \
-   --batch_size 1     
-   ```
-2. Inferencing Only
-   ```bash
-   python3 inferencing.py \
-   --left_dir /path/to/left/rectified_images \
-   --right_dir /path/to/right/rectified_images \
-   --num_adapt 0 \
-   --weights_path /path/to/pretrained/model \
-   --height 480 \
-   --width 640 \
-   --batch_size 1     
-   ```
+There are three ways to run it:
+1. **Inferencing only**: the model doesn't change. This is the fastest option, and a good choice when the model already suits your images.
+2. **Full MAD**: the whole model adapts to every batch of images it sees, without groundtruth. It adapts the quickest, but each step takes the most work.
+3. **MAD**: only some of the modules adapt at each step, chosen randomly or in order. Each step is lighter, but it takes longer to adapt.
+
+For a live camera, call `model.adapt_step` for each new frame. It returns the disparity and adapts the model in the same step.
+
 ## Adaptation Results
 ### Disparity Maps
 The image below shows the predictions of the different methods at each step. The depth map colors are such that red is closest, green is medium distance and blue far.
 
-Starting from the left to right column:
+From left to right:
 1. Left rectified RGB images.
-2. Disparity predictions from the pretrained Kitti model (no adaptation).
-3. Disparity predictions from pretrained synthetic weights with full MAD (adapting all 6 modules).
-4. Disparity predictions from pretrained synthetic weights with MAD (adapting 1 module randomly).
-5. Disparity predictions from pretrained synthetic weights (no adaptation).
+2. The `kitti` model, without adaptation.
+3. The `flyingthings` model with full MAD (adapting all 6 modules).
+4. The `flyingthings` model with MAD (adapting 1 random module).
+5. The `flyingthings` model without adaptation.
 
+None of these images were used for training, but they were used to select the best epoch of the `kitti` model. The models adapt without groundtruth and loop over the same 40 KITTI pairs, so the later rows show scenes they have adapted to before. `scripts/adaptation_results.py` creates this image.
 
 ![image](images/adaptation_results.png)
 
-### Inferencing speed
-The table and graph below shows the frames per second for the different inferencing modes on dataset sizes of 100, 1,000 and 10,000 images, using an RTX 3050 Ti laptop GPU. The results were obtained using the evaluation.py script on kitti images (480x640) with no logging or saving images. The results show the model perform significantly faster on larger dataset sizes. The MAD adaptation modes only start to show a sizeable benefit over Full MAD at the 10,000 dataset size. Sequential MAD performs consistently worse than both Full MAD and random MAD at all dataset sizes, making this method redundant unless further optimizations can be found.
+The average error in pixels of each method on these images:
 
-Note that graph execution is enabled by default using all methods. This provides a speed increase at the cost of having a very slow start while the graph is being traced. The results show that the graph tracing overhead gets diminished as the dataset size increases.
+| Method | First time through the 40 pairs | Last quarter of the steps |
+|---|---|---|
+| `kitti` model | 0.68 | 0.68 |
+| `flyingthings` with full MAD | 2.77 | 0.90 |
+| `flyingthings` with MAD | 4.37 | 1.05 |
+| `flyingthings` without adaptation | 4.41 | 4.43 |
 
-|                  | FPS 100 | FPS 1,000 | FPS 10,000 |
-|------------------|---------|-----------|------------|
-| No Adaptation    | 11.1    | 31.8      | 37.8       |
-| Full MAD         | 2.6     | 10.3      | 14.2       |
-| MAD 1 Random     | 2.4     | 11.1      | 18.6       |
-| MAD 2 Random     | 2.4     | 10.7      | 18.4       |
-| MAD 3 Random     | 2.3     | 10.8      | 16.9       |
-| MAD 4 Random     | 2.2     | 11.0      | 15.1       |
-| MAD 5 Random     | 2.1     | 9.9       | 14.4       |
-| MAD 1 Sequential | 2.1     | 9.6       | 14.5       |
-| MAD 2 Sequential | 2       | 8.1       | 11.6       |
-| MAD 3 Sequential | 1.9     | 6.7       | 8.9        |
-| MAD 4 Sequential | 1.8     | 5.7       | 7.2        |
-| MAD 5 Sequential | 1.8     | 5.1       | 6.2        |
+## Limitations
+- The images must be rectified, and the left and right image can't be swapped.
+- `flyingthings` can predict far too large disparities on plain surfaces like roads. Finetuning or adaptation fixes this, otherwise use `flyingthings_general`.
+- The `kitti` model is specialised in driving scenes and is less accurate on other images.
 
-![image](images/frame_rate_line_plot.png)
+## Tests
+The backend can't change while Python is running, so run the tests once for each backend:
+
+```bash
+KERAS_BACKEND=jax python tests/test_mad.py
+KERAS_BACKEND=tensorflow python tests/test_mad.py
+KERAS_BACKEND=torch python tests/test_mad.py
+```
+
+With JAX on a GPU, a few tests can fail on small rounding differences. Set `JAX_PLATFORMS=cpu` to avoid this.
 
 ## BibTeX entry and citation info
 

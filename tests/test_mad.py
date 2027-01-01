@@ -192,6 +192,10 @@ def test_data_loader():
         # Every epoch has a new order
         assert order[:8] != order[8:]
         assert len(load(max_samples=4)) == 4
+        for drop_remainder, sizes in ((True, [3, 3]), (False, [3, 3, 2])):
+            batches = StereoDatasetCreator(
+                f"{folder}/left", f"{folder}/right", 32, 64, batch_size=3, drop_remainder=drop_remainder)()
+            assert [len(batch["left_input"]) for batch in batches] == sizes
         # The augmentation goes outside of [0, 1], that must survive the compact format
         image = tf.constant([[[-0.3, 0.0, 1.3]]])
         np.testing.assert_allclose(StereoDatasetCreator._to_uint16(image).numpy() * (2 / 65535) - 0.5, image, atol=2e-5)
